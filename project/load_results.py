@@ -16,6 +16,7 @@ blows from. Times are naive UTC; pressures are in hPa. Station data are read on 
 """
 
 import re
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
@@ -66,10 +67,15 @@ def temperature(theta, p):
 
 
 def _read_numeric(path: Path, ncols: int) -> np.ndarray:
-    """A time series file's rows after its header, as an (ntimes, ncols) array."""
+    """A time series file's rows after its header, as an (ntimes, ncols) array. A truncated last row is dropped."""
     with open(path) as f:
         f.readline()
-        return np.array(f.read().split(), dtype=float).reshape(-1, ncols)
+        values = np.array(f.read().split(), dtype=float)
+    extra = values.size % ncols
+    if extra:
+        warnings.warn(f"{path}: last row truncated ({extra} of {ncols} values); dropped it", stacklevel=2)
+        values = values[:-extra]
+    return values.reshape(-1, ncols)
 
 
 class Station:

@@ -42,6 +42,10 @@ TOWER_VARIABLES = ["u",          # west-east wind (m/s)
                    "obukhov_length",  # local Obukhov length -ustar^3 vpt / (kappa g buoy_flux) (m)
                    "rig"]        # gradient Richardson number N^2 / shear^2
 
+TOWER_UNITS = {"u": "m/s", "v": "m/s", "ws": "m/s", "ws_mean": "m/s", "wd": "degrees", "theta": "K", "t": "K",
+               "vpt": "K", "p": "hPa", "qv": "kg/kg", "exch_h": "m2/s", "exch_m": "m2/s", "tke": "m2/s2",
+               "heat_flux": "K m/s", "buoy_flux": "K m/s", "momt_flux": "m2/s2", "ustar": "m/s", "obukhov_length": "m", "rig": ""}
+
 # Mesonet variables, named as in load_results' Station.df except t2 (its t)
 MESONET_VARIABLES = ["t2",    # 2 m temperature (K)
                      "t9",    # 9 m temperature (K)

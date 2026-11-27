@@ -20,7 +20,8 @@ on it.
 
 Tower: the event's own ttu-tower-processing run, tagged "llj_<event>" (configs/tower/), reduced to the variables with
 model counterparts. Its 15-min slot averages are labeled by slot start, so a slot labeled T is centred
-7.5 min after the model output at T. The window holds 96 slots; missing ones are NaN.
+7.5 min after the model output at T. The window holds 96 slots; missing ones are NaN. By default the values
+ttu-tower-processing's tertiary filtering removes are kept (load_tower_data's keep_flagged).
 
 Mesonet: MESONET_DIR/<start>_<end>/ (YYYYmmddHHMM), one folder per event, for the tslist's stations
 (prepare_runs.select_stations); those without data are listed in MesonetObservations.missing. QC (wtxmeso.qc): values
@@ -38,7 +39,6 @@ import numpy as np
 import pandas as pd
 
 import ttu_tower
-from ttu_tower.io import store
 from ttu_tower.math.polar import bearing_to_vector, vector_to_bearing
 from ttu_tower.physics import thermo
 import wtxmeso
@@ -75,15 +75,17 @@ MESONET_COLUMNS = ["t",     # 2 m temperature (K)
 # Tower
 # ---------------------------------------------------------------------------------------------------------------
 
-def load_tower_data(event: str, variant: str = "mrd") -> TowerData:
+def load_tower_data(event: str, variant: str = "mrd", keep_flagged: bool = True) -> TowerData:
     """The observed tower: TOWER_OBSERVED at the booms of TOWER_HEIGHTS, with the turbulence quantities (exch_h ...
-    ustar, obukhov_length) of ttu_tower's variant "mrd", "mrd_unexcised" or "naive"."""
-    wide_dir = ttu_tower.find_run(f"llj_{event}") / "tertiary" / "wide"
-    paths = sorted(wide_dir.glob("*.parquet"))
-    if not paths:
-        raise FileNotFoundError(f"no tower wide files in {wide_dir}")
+    ustar, obukhov_length) of ttu_tower's variant "mrd", "mrd_unexcised" or "naive". keep_flagged keeps the values
+    ttu_tower's tertiary filtering removes (low coverage, or too many bounds/spike-flagged samples), with rig, exch_h
+    and exch_m computed from them (ttu_tower.load_results(..., filtered=False))."""
+    tag = f"llj_{event}"
     columns = {var: [col.format(b=b, v=variant) for b in TOWER_HEIGHTS] for var, col in TOWER_OBSERVED.items()}
-    df = store.read_paths(paths, columns=["slot_start", *sum(columns.values(), [])]).set_index("slot_start")
+    df = ttu_tower.load_results(tag, "wide", columns=["slot_start", *sum(columns.values(), [])],
+                                filtered=not keep_flagged).set_index("slot_start")
+    if df.empty:
+        raise FileNotFoundError(f"no tower data in run {tag} ({ttu_tower.find_run(tag)})")
     df.index = df.index.tz_convert("UTC").tz_localize(None)
     df = df.reindex(tower_slots(event))
     booms = pd.Index(list(TOWER_HEIGHTS), name="boom")
