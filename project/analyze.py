@@ -10,6 +10,7 @@ import pandas as pd
 _DEFAULT_SCHEMES = ["ysu", "mynn", "acm2"]
 _DEFAULT_START_TIME = 4
 _DEFAULT_END_TIME = 16
+_DEFAULT_MAP_PLOT_TIMES = [4, 8, 12, 16]  # UTC hours for mesonet map plots
 _RESTRICT_BOOMS = list(range(4, 11))  # booms to include in tower profile plots (4-10 inclusive)
 
 def event_to_case(event: str) -> str:
@@ -27,6 +28,9 @@ class Results:
         for output in run_outputs:
             self.mesonet[output.scheme] = transform_meso.get_mesonet_model(output) if mesonet_obs is not None else None
             self.tower[output.scheme] = transform_tower.get_tower_model(output) if tower_obs is not None else None
+        for points in self.mesonet.values():
+            if points is not None:
+                points.data["dt"] = points["t9"] - points["t2"]  # surface inversion strength
 
     @staticmethod
     def from_event(event: str, schemes: list[str]=_DEFAULT_SCHEMES, need_mesonet: bool=True, need_tower: bool=True):
@@ -35,18 +39,6 @@ class Results:
 
         run_outputs = [load_results.load_run(event, scheme) for scheme in schemes]
         return Results(mesonet_obs, tower_obs, run_outputs)
-
-r"""
-\begin{frame}{Jet wind profile characteristics: definitions}
-	\begin{itemize}
-		\item Start time: timestamp of first time window at which jet criteria are satisfied
-		\item Duration: length of time period during which jet criteria are satisfied
-		\item Jet height: mean height of nose (boom height where peak 10-minute mean wind speed observed) throughout event duration
-		\item Jet average speed: mean nose speed throughout event duration
-		\item Jet max speed: maximum 10-minute window mean nose speed observation
-	\end{itemize} % TODO: if model results do not satisfy original identification criteria, consider relaxing them [at least for this characterization; if relaxing the original identification criteria need to update identification stats], just make sure to apply consistently between obs and model
-\end{frame}
-"""
 
 def tower_profile_plots(results: Results, start_time: str, end_time: str, interpolate: bool, output_dir: pathlib.Path, case: str):
     min_ws = np.inf
@@ -81,7 +73,6 @@ _JET_ROWS = {"start": "Start time (UTC)",  # deltas in min
              "inversion": "Inversion strength (K)"}
 
 def _jet_value(stats: jets.JetStats, key: str):
-    # Table value of one characteristic: start as HH:MM, duration in minutes, the rest as is
     value = getattr(stats, key)
     if key == "start":
         return value.strftime("%H:%M") if pd.notna(value) else np.nan
@@ -90,7 +81,6 @@ def _jet_value(stats: jets.JetStats, key: str):
     return value
 
 def _jet_delta(model: jets.JetStats, obs: jets.JetStats, key: str):
-    # model - obs, with start time differences in minutes
     if key in ("start", "duration"):
         delta = getattr(model, key) - getattr(obs, key)
         return delta / pd.Timedelta("1min") if pd.notna(delta) else np.nan
@@ -111,11 +101,76 @@ def tower_jet_stats(results: Results, start_time: str, end_time: str, output_dir
     table = table.map(lambda x: round(x, 2) if isinstance(x, float) else x)
     table.to_csv(output_dir / f"{case}_tower_jet_stats.csv", na_rep="--")
 
-def mesonet_map_plots(results: Results, start_time: str, end_time: str, output_dir: pathlib.Path, case: str):
-    pass
+_MAP_VARS = {"t2": ("2 m temperature", "K", "RdYlBu_r"),  # variable -> name, unit, colormap
+             "dt": ("Inversion strength $T_9 - T_2$", "K", "plasma"),
+             "ws": ("10 m wind speed", "m/s", "YlGnBu")}
+_STAT_CMAPS = {"rmse": "YlOrRd", "mae": "YlOrRd", "me": "RdBu_r"}
+_STAT_ROWS = {"t2": "T2 (K)", "dt": "Delta T (K)", "ws": "|U10| (m/s)", "wd": "phi10 (deg)"}
+_CALM_SPEED = 1.0  # threshold to consider wind direction errors (m/s)
+
+def _errors(model, obs, variable: str, start_time: str, end_time: str) -> pd.DataFrame:
+    # model - obs (time x station) in the analysis window; wd wrapped to [-180, 180) without calm pairs
+    diff = transform_meso.difference(model, obs)[variable].loc[start_time:end_time]
+    if variable == "wd":
+        calm = (model["ws"] < _CALM_SPEED) | (obs["ws"] < _CALM_SPEED)
+        diff = diff.mask(calm.loc[start_time:end_time])
+    return diff
+
+def _error_stats(diff: pd.DataFrame, circular: bool = False, axis=None) -> dict:
+    # RMSE, MAE and ME over axis (0: per station, None: pooled); ME as a circular mean for directions
+    if circular:
+        rad = np.deg2rad(diff)
+        me = np.rad2deg(np.arctan2(np.sin(rad).mean(axis=axis), np.cos(rad).mean(axis=axis)))
+    else:
+        me = diff.mean(axis=axis)
+    return {"rmse": np.sqrt((diff ** 2).mean(axis=axis)), "mae": diff.abs().mean(axis=axis), "me": me}
+
+def mesonet_map_plots(results: Results, start_time: str, end_time: str, output_dir: pathlib.Path, case: str,
+                      borders=("states", "counties"), animate: bool = False, plot_times: list[int] = _DEFAULT_MAP_PLOT_TIMES):
+    obs = results.mesonet["obs"]
+    times = obs.times[(obs.times >= start_time) & (obs.times <= end_time)]
+    models = {scheme: points for scheme, points in results.mesonet.items() if scheme != "obs"}
+    for var, (name, unit, cmap) in _MAP_VARS.items():
+        var_dir = output_dir / f"mesonet_{var}"
+        os.makedirs(var_dir, exist_ok=True)
+
+        # Animations, on one color scale per variable
+        values = np.concatenate([points[var].loc[times].to_numpy().ravel() for points in results.mesonet.values()])
+        vmin, vmax = np.nanquantile(values, [0.01, 0.99])
+        for source, points in results.mesonet.items():
+            if animate:
+                plotting.mesonet_animation(points, var, times, f"{name} ({unit})", cmap, vmin, vmax, barbs=var == "ws",
+                                           title=source.upper(), saveto=var_dir / f"{case}_{var}_{source}.gif",
+                                           borders=borders)
+            for time in times[times.hour.isin(plot_times) & (times.minute == 0)]:
+                plotting.mesonet_map(points, var, time, barbs=var == "ws", label=f"{name} ({unit})", cmap=cmap,
+                                     vmin=vmin, vmax=vmax, title=f"{source.upper()} {name} ({unit})",
+                                     saveto=var_dir / f"{case}_{var}_{source}_{time:%H%M}.pdf", borders=borders)
+
+        stats = {scheme: pd.DataFrame(_error_stats(_errors(points, obs, var, start_time, end_time), axis=0))
+                 for scheme, points in models.items()}
+        err_max = max(df[["rmse", "mae"]].max().max() for df in stats.values())
+        me_max = max(df["me"].abs().max() for df in stats.values())
+        for scheme, df in stats.items():
+            for stat, stat_cmap in _STAT_CMAPS.items():
+                vmin, vmax = (-me_max, me_max) if stat == "me" else (0, err_max)
+                plotting.station_map(df[stat], obs.stations, f"{name} {stat.upper()} ({unit})", stat_cmap, vmin, vmax,
+                                     title=f"{scheme.upper()} {stat.upper()}",
+                                     saveto=var_dir / f"{case}_{var}_{scheme}_{stat}.pdf", borders=borders)
 
 def mesonet_stats(results: Results, start_time: str, end_time: str, output_dir: pathlib.Path, case: str):
-    pass
+    obs = results.mesonet["obs"]
+    columns = {}
+    for scheme, model in results.mesonet.items():
+        if scheme == "obs":
+            continue
+        stats = {var: _error_stats(_errors(model, obs, var, start_time, end_time), circular=var == "wd")
+                 for var in _STAT_ROWS}
+        for stat in _STAT_CMAPS:
+            columns[(scheme.upper(), stat.upper())] = {label: stats[var][stat] for var, label in _STAT_ROWS.items()}
+    table = pd.DataFrame(columns).astype(float).round(2)
+    table.columns.names = [None, "Variable"]
+    table.to_csv(output_dir / f"{case}_mesonet_stats.csv", na_rep="--")
 
 def parse():
     parser = argparse.ArgumentParser(description="Analyze model results and observations for a given event, generating plots and output tables.")
@@ -125,7 +180,10 @@ def parse():
     parser.add_argument("--start-time", type=int, default=_DEFAULT_START_TIME, help="Start time for analysis (Z time, integer hour; default: 6)")
     parser.add_argument("--end-time", type=int, default=_DEFAULT_END_TIME, help="End time for analysis (Z time, integer hour; default: 14)")
     parser.add_argument("--no-interpolate", action="store_true", help="Do not interpolate tower profiles in time for plots (default: interpolate)")
+    parser.add_argument("--no-borders", type=str, nargs="*", choices=["states", "counties"], help="Leave borders off mesonet maps: the ones listed, or all if none are (default: states and counties on)")
     parser.add_argument("--output-dir", "-o", type=str, default="./analysis", help="Directory to save output plots and tables (default: './analysis')")
+    parser.add_argument("--animate", action="store_true", help="Generate mesonet animations (default: False)")
+    parser.add_argument("--map-plot-times", type=int, nargs="+", default=_DEFAULT_MAP_PLOT_TIMES, help=f"UTC hours for mesonet map plots (default: {_DEFAULT_MAP_PLOT_TIMES})")
     args = parser.parse_args()
     return args
 
@@ -143,6 +201,10 @@ def main():
     start_time = convert_z_time_to_str(args.event, args.start_time)
     end_time = convert_z_time_to_str(args.event, args.end_time)
     interpolate = not args.no_interpolate
+    animate = args.animate
+    plot_times = args.map_plot_times
+    off = ["states", "counties"] if args.no_borders == [] else (args.no_borders or [])  # bare --no-borders: all off
+    borders = [b for b in ("states", "counties") if b not in off]
     output_dir = pathlib.Path(args.output_dir) / args.event
     case = event_to_case(args.event)
     os.makedirs(output_dir, exist_ok=True)
@@ -154,7 +216,7 @@ def main():
         tower_jet_stats(results, start_time, end_time, output_dir, case)
     if args.type in ["maps", "all"]:
         print("Generating mesonet map plots...")
-        mesonet_map_plots(results, start_time, end_time, output_dir, case)
+        mesonet_map_plots(results, start_time, end_time, output_dir, case, borders, animate, plot_times)
     if args.type in ["stats", "all"]:
         print("Generating mesonet stats...")
         mesonet_stats(results, start_time, end_time, output_dir, case)
